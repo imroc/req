@@ -62,6 +62,8 @@ func TestGenerateCurlCommandCookies(t *testing.T) {
 	r.SetURL("https://example.com/")
 
 	assertCurlContains(t, r.GenerateCurlCommand(), "-H 'Cookie: sid=abc; theme=dark'")
+	r.client.SetCommonCookies(&http.Cookie{Name: "lang", Value: "en"})
+	assertCurlContains(t, r.GenerateCurlCommand(), "-H 'Cookie: sid=abc; theme=dark; lang=en'")
 }
 
 func TestGenerateCurlCommandBasicAuth(t *testing.T) {

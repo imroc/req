@@ -144,6 +144,31 @@ func TestRetryWithSetResult(t *testing.T) {
 	tests.AssertEqual(t, "test=test", headers.Get("Cookie"))
 }
 
+func TestRetryDoesNotDuplicateCommonCookies(t *testing.T) {
+	const want = "request=one; common=two"
+	attempts := 0
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		if got := r.Header.Get("Cookie"); got != want {
+			t.Errorf("attempt %d Cookie header = %q, want %q", attempts, got, want)
+		}
+		if attempts == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer s.Close()
+
+	resp, err := C().SetCommonCookies(&http.Cookie{Name: "common", Value: "two"}).R().
+		SetCookies(&http.Cookie{Name: "request", Value: "one"}).
+		SetRetryCount(1).
+		SetRetryFixedInterval(0).
+		SetRetryCondition(func(resp *Response, _ error) bool {
+			return resp.StatusCode == http.StatusServiceUnavailable
+		}).Get(s.URL)
+	assertSuccess(t, resp, err)
+	tests.AssertEqual(t, 1, resp.Request.RetryAttempt)
+}
+
 func TestRetryWithModify(t *testing.T) {
 	tokens := []string{"badtoken1", "badtoken2", "goodtoken"}
 	tokenIndex := 0

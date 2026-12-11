@@ -34,9 +34,7 @@ func (r *Request) GenerateCurlCommand() string {
 	}
 
 	// The request has not been sent yet, run the request-building middlewares
-	// on a copy so the original request is left untouched (avoids, for example,
-	// cookies being appended twice or the body being marshaled twice when the
-	// same request is later sent).
+	// on a copy so the original request is left untouched.
 	rc := *r
 	rc.Headers = r.Headers.Clone()
 	if rc.Headers == nil {
@@ -66,9 +64,7 @@ func (r *Request) GenerateCurlCommand() string {
 	if req.Header == nil {
 		req.Header = make(http.Header)
 	}
-	for _, cookie := range rc.Cookies {
-		req.AddCookie(cookie)
-	}
+	rc.addCookies(req)
 	return buildCurlCommand(req, rc.Body)
 }
 

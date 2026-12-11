@@ -219,6 +219,15 @@ func (r *Request) SetCookies(cookies ...*http.Cookie) *Request {
 	return r
 }
 
+func (r *Request) addCookies(req *http.Request) {
+	for _, cookie := range r.Cookies {
+		req.AddCookie(cookie)
+	}
+	for _, cookie := range r.client.Cookies {
+		req.AddCookie(cookie)
+	}
+}
+
 // SetQueryString set URL query parameters for the request using
 // raw query string.
 func (r *Request) SetQueryString(query string) *Request {
