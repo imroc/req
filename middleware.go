@@ -608,11 +608,3 @@ func parseRequestHeader(c *Client, r *Request) error {
 	}
 	return nil
 }
-
-func parseRequestCookie(c *Client, r *Request) error {
-	if len(c.Cookies) > 0 || r.RetryAttempt <= 0 {
-		r.Cookies = append(r.Cookies, c.Cookies...)
-	}
-
-	return nil
-}

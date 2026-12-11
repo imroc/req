@@ -1744,7 +1744,6 @@ func C() *Client {
 	}
 	beforeRequest := []RequestMiddleware{
 		parseRequestHeader,
-		parseRequestCookie,
 		parseRequestURL,
 		parseRequestBody,
 	}
@@ -1937,9 +1936,7 @@ func (c *Client) roundTrip(r *Request) (resp *Response, err error) {
 		GetBody:       getBody,
 		Close:         r.close,
 	}
-	for _, cookie := range r.Cookies {
-		req.AddCookie(cookie)
-	}
+	r.addCookies(req)
 	var bodyWraps []wrapResponseBodyFunc
 	if r.downloadLimit > 0 {
 		limit := r.downloadLimit
