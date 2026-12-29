@@ -2,11 +2,8 @@ package req
 
 import (
 	"context"
-	"crypto/md5"
-	"encoding/hex"
 	"fmt"
 	"io"
-	"math"
 	urlpkg "net/url"
 	"os"
 	"path/filepath"
@@ -15,60 +12,15 @@ import (
 )
 
 type ParallelDownload struct {
-	url          string
-	client       *Client
-	concurrency  int
-	output       io.Writer
-	filename     string
-	segmentSize  int64
-	perm         os.FileMode
-	tempRootDir  string
-	tempDir      string
-	taskCh       chan *downloadTask
-	doneCh       chan struct{}
-	wgDoneCh     chan struct{}
-	errCh        chan error
-	wg           sync.WaitGroup
-	taskMap      map[int]*downloadTask
-	taskNotifyCh chan *downloadTask
-	mu           sync.Mutex
-	lastIndex    int
-}
-
-func (pd *ParallelDownload) completeTask(task *downloadTask) {
-	pd.mu.Lock()
-	pd.taskMap[task.index] = task
-	pd.mu.Unlock()
-	go func() {
-		select {
-		case pd.taskNotifyCh <- task:
-		case <-pd.doneCh:
-		}
-	}()
-}
-
-func (pd *ParallelDownload) popTask(index int) *downloadTask {
-	pd.mu.Lock()
-	if task, ok := pd.taskMap[index]; ok {
-		delete(pd.taskMap, index)
-		pd.mu.Unlock()
-		return task
-	}
-	pd.mu.Unlock()
-	for {
-		task := <-pd.taskNotifyCh
-		if task.index == index {
-			pd.mu.Lock()
-			delete(pd.taskMap, index)
-			pd.mu.Unlock()
-			return task
-		}
-	}
-}
-
-func md5Sum(s string) string {
-	sum := md5.Sum([]byte(s))
-	return hex.EncodeToString(sum[:])
+	url         string
+	client      *Client
+	concurrency int
+	output      io.Writer
+	filename    string
+	segmentSize int64
+	perm        os.FileMode
+	tempRootDir string
+	tempDir     string
 }
 
 func (pd *ParallelDownload) ensure() error {
@@ -84,22 +36,18 @@ func (pd *ParallelDownload) ensure() error {
 	if pd.tempRootDir == "" {
 		pd.tempRootDir = os.TempDir()
 	}
-	pd.tempDir = filepath.Join(pd.tempRootDir, md5Sum(pd.url))
+	if err := os.MkdirAll(pd.tempRootDir, os.ModePerm); err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp(pd.tempRootDir, "req-download-*")
+	if err != nil {
+		return err
+	}
+	pd.tempDir = dir
 	if pd.client.DebugLog {
 		pd.client.log.Debugf("use temporary directory %s", pd.tempDir)
 		pd.client.log.Debugf("download with %d concurrency and %d bytes segment size", pd.concurrency, pd.segmentSize)
 	}
-	err := os.MkdirAll(pd.tempDir, os.ModePerm)
-	if err != nil {
-		return err
-	}
-
-	pd.taskCh = make(chan *downloadTask)
-	pd.doneCh = make(chan struct{})
-	pd.wgDoneCh = make(chan struct{})
-	pd.errCh = make(chan error)
-	pd.taskMap = make(map[int]*downloadTask)
-	pd.taskNotifyCh = make(chan *downloadTask)
 	return nil
 }
 
@@ -143,87 +91,72 @@ type downloadTask struct {
 	index                int
 	rangeStart, rangeEnd int64
 	tempFilename         string
-	tempFile             *os.File
 }
 
-func (pd *ParallelDownload) handleTask(t *downloadTask, ctx ...context.Context) {
-	pd.wg.Add(1)
-	defer pd.wg.Done()
+func (pd *ParallelDownload) handleTask(ctx context.Context, t *downloadTask) error {
 	t.tempFilename = getRangeTempFile(t.rangeStart, t.rangeEnd, pd.tempDir)
 	if pd.client.DebugLog {
 		pd.client.log.Debugf("downloading segment %d-%d", t.rangeStart, t.rangeEnd)
 	}
 	file, err := os.OpenFile(t.tempFilename, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666)
 	if err != nil {
-		pd.errCh <- err
-		return
+		return err
 	}
-	err = pd.client.Get(pd.url).
+	// Keep ownership of the file even if the request fails before handleDownload.
+	defer file.Close()
+	return pd.client.Get(pd.url).
 		SetHeader("Range", fmt.Sprintf("bytes=%d-%d", t.rangeStart, t.rangeEnd)).
-		SetOutput(file).
-		Do(ctx...).Err
-
-	if err != nil {
-		pd.errCh <- err
-		return
-	}
-	t.tempFile = file
-	pd.completeTask(t)
+		SetOutput(struct{ io.Writer }{file}).
+		Do(ctx).Err
 }
 
-func (pd *ParallelDownload) startWorker(ctx ...context.Context) {
-	for {
-		select {
-		case t := <-pd.taskCh:
-			pd.handleTask(t, ctx...)
-		case <-pd.doneCh:
-			return
-		}
-	}
-}
-
-func (pd *ParallelDownload) mergeFile() {
-	defer pd.wg.Done()
-	file, err := pd.getOutputFile()
-	if err != nil {
-		pd.errCh <- err
-		return
-	}
-	for i := 0; ; i++ {
-		task := pd.popTask(i)
-		tempFile, err := os.Open(task.tempFilename)
+func (pd *ParallelDownload) mergeFile(ctx context.Context, completed <-chan *downloadTask, count int) error {
+	file := pd.output
+	if file == nil {
+		output, err := pd.getOutputFile()
 		if err != nil {
-			pd.errCh <- err
-			return
+			return err
+		}
+		defer output.Close()
+		file = output
+	}
+	// Only the merger owns the out-of-order results.
+	pending := make(map[int]*downloadTask)
+	for i := 0; i < count; i++ {
+		for pending[i] == nil {
+			select {
+			case task := <-completed:
+				pending[task.index] = task
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		tempFile, err := os.Open(pending[i].tempFilename)
+		delete(pending, i)
+		if err != nil {
+			return err
 		}
 		_, err = io.Copy(file, tempFile)
 		tempFile.Close()
 		if err != nil {
-			pd.errCh <- err
-			return
+			return err
 		}
-		if i < pd.lastIndex {
-			continue
-		}
-		break
 	}
-	if pd.client.DebugLog {
-		pd.client.log.Debugf("removing temporary directory %s", pd.tempDir)
-	}
-	err = os.RemoveAll(pd.tempDir)
-	if err != nil {
-		pd.errCh <- err
-	}
+	return nil
 }
 
-func (pd *ParallelDownload) Do(ctx ...context.Context) error {
-	err := pd.ensure()
-	if err != nil {
+func (pd *ParallelDownload) Do(ctx ...context.Context) (err error) {
+	if err := pd.ensure(); err != nil {
 		return err
 	}
-	for i := 0; i < pd.concurrency; i++ {
-		go pd.startWorker(ctx...)
-	}
+	defer func() {
+		if cleanupErr := os.RemoveAll(pd.tempDir); err == nil {
+			err = cleanupErr
+		}
+	}()
 	resp := pd.client.Head(pd.url).Do(ctx...)
 	if resp.Err != nil {
 		return resp.Err
@@ -231,53 +164,67 @@ func (pd *ParallelDownload) Do(ctx ...context.Context) error {
 	if resp.ContentLength <= 0 {
 		return fmt.Errorf("bad content length: %d", resp.ContentLength)
 	}
-	pd.lastIndex = int(math.Ceil(float64(resp.ContentLength)/float64(pd.segmentSize))) - 1
-	pd.wg.Add(1)
-	go pd.mergeFile()
-	go func() {
-		pd.wg.Wait()
-		close(pd.wgDoneCh)
-	}()
-	totalBytes := resp.ContentLength
-	start := int64(0)
-	for i := 0; ; i++ {
-		end := start + (pd.segmentSize - 1)
-		if end > (totalBytes - 1) {
-			end = totalBytes - 1
-		}
-		task := &downloadTask{
-			index:      i,
-			rangeStart: start,
-			rangeEnd:   end,
-		}
-		pd.taskCh <- task
-		if end < (totalBytes - 1) {
-			start = end + 1
-			continue
-		}
-		break
+
+	parent := context.Background()
+	if len(ctx) > 0 && ctx[0] != nil {
+		parent = ctx[0]
 	}
-	select {
-	case <-pd.wgDoneCh:
-		if pd.client.DebugLog {
-			if pd.filename != "" {
-				pd.client.log.Debugf("download completed from %s to %s", pd.url, pd.filename)
-			} else {
-				pd.client.log.Debugf("download completed for %s", pd.url)
-			}
+	run, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	count := int((resp.ContentLength-1)/pd.segmentSize + 1)
+	tasks := make(chan *downloadTask)
+	completed := make(chan *downloadTask)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		if err := pd.mergeFile(run, completed, count); err != nil {
+			cancel(err)
 		}
-		close(pd.doneCh)
-	case err := <-pd.errCh:
+	})
+	for range min(pd.concurrency, count) {
+		wg.Go(func() {
+			for task := range tasks {
+				if run.Err() != nil {
+					return
+				}
+				if err := pd.handleTask(run, task); err != nil {
+					cancel(err)
+					return
+				}
+				select {
+				case completed <- task:
+				case <-run.Done():
+					return
+				}
+			}
+		})
+	}
+
+dispatch:
+	for i := range count {
+		start := int64(i) * pd.segmentSize
+		end := start + min(pd.segmentSize, resp.ContentLength-start) - 1
+		select {
+		case tasks <- &downloadTask{index: i, rangeStart: start, rangeEnd: end}:
+		case <-run.Done():
+			break dispatch
+		}
+	}
+	close(tasks)
+	wg.Wait()
+	if err := context.Cause(run); err != nil {
 		return err
+	}
+	if pd.client.DebugLog {
+		if pd.filename != "" {
+			pd.client.log.Debugf("download completed from %s to %s", pd.url, pd.filename)
+		} else {
+			pd.client.log.Debugf("download completed for %s", pd.url)
+		}
 	}
 	return nil
 }
 
-func (pd *ParallelDownload) getOutputFile() (io.Writer, error) {
-	outputFile := pd.output
-	if outputFile != nil {
-		return outputFile, nil
-	}
+func (pd *ParallelDownload) getOutputFile() (*os.File, error) {
 	if pd.filename == "" {
 		u, err := urlpkg.Parse(pd.url)
 		if err != nil {
@@ -294,8 +241,9 @@ func (pd *ParallelDownload) getOutputFile() (io.Writer, error) {
 			pd.filename = "download"
 		}
 	}
-	if pd.client.outputDirectory != "" && !filepath.IsAbs(pd.filename) {
-		pd.filename = filepath.Join(pd.client.outputDirectory, pd.filename)
+	filename := pd.filename
+	if pd.client.outputDirectory != "" && !filepath.IsAbs(filename) {
+		filename = filepath.Join(pd.client.outputDirectory, filename)
 	}
-	return os.OpenFile(pd.filename, os.O_RDWR|os.O_CREATE|os.O_TRUNC, pd.perm)
+	return os.OpenFile(filename, os.O_RDWR|os.O_CREATE|os.O_TRUNC, pd.perm)
 }
