@@ -798,7 +798,8 @@ retry:
 		contextCanceled := errors.Is(err, context.Canceled)
 
 		for _, f := range r.afterResponse {
-			if err = f(r.client, resp); err != nil {
+			if e := f(r.client, resp); e != nil {
+				err = e
 				return
 			}
 		}
