@@ -513,7 +513,11 @@ func handleDownload(c *Client, r *Response) (err error) {
 		closeq(output)
 	}()
 
-	_, err = io.Copy(output, body)
+	n, err := io.Copy(output, body)
+	// A retry can't rewind the caller's writer, or reopen one closed above.
+	if _, closer := output.(io.Closer); err != nil && r.Request.outputFile == "" && (n > 0 || closer) {
+		r.Request.outputSpent = true
+	}
 	r.setReceivedAt()
 	return
 }

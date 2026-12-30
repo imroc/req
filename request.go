@@ -68,6 +68,7 @@ type Request struct {
 	ctx                context.Context
 	uploadFiles        []*FileUpload
 	uploadReader       []io.ReadCloser
+	outputSpent        bool // a failed download left output unusable
 	outputFile         string
 	output             io.Writer
 	trace              *clientTrace
@@ -745,6 +746,9 @@ func (r *Request) prepareRetry(resp *Response, err error) {
 
 // tryRetry attempts retry after an error. Returns true if the request loop should continue.
 func (r *Request) tryRetry(resp **Response, err error) bool {
+	if r.outputSpent { // another attempt would append to what is there
+		return false
+	}
 	if *resp == nil {
 		*resp = &Response{Request: r}
 	}
@@ -768,6 +772,7 @@ func (r *Request) do() (resp *Response, err error) {
 		}
 	}()
 
+	r.outputSpent = false
 retry:
 	for {
 		if r.Headers == nil {
